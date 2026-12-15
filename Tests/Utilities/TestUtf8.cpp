@@ -281,3 +281,9 @@ TEST_CASE("Direct splitting preserves stream token semantics", "[string]")
         CHECK((source.empty() || source == "value"));
     }
 }
+
+TEST_CASE("ConvertString rejects a source beyond the allocation bound", "[string]")
+{
+    const std::wstring_view huge(L"x", std::numeric_limits<std::size_t>::max() / 2);
+    CHECK_THROWS_AS(StringUtility::ConvertString<std::string>(huge), std::length_error);
+}

@@ -2,14 +2,45 @@
 #include <LLUtils/BoundedWorkQueue.h>
 #include <LLUtils/Emergency.h>
 #include <LLUtils/FileHandle.h>
+#include <LLUtils/NativeFile.h>
+#include <LLUtils/Platform.h>
 #include <LLUtils/ScopedFileLock.h>
 #include <LLUtils/RepetitionLimiter.h>
+#include <LLUtils/Thread.h>
+#include <LLUtils/UniqueIDProvider.h>
+#include "../Support/AllocFailure.h"
 #include "../Support/TempFolder.h"
+#include <array>
 #include <atomic>
 #include <future>
 #include <latch>
 #include <stdexcept>
 #include <thread>
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+    #include <csignal>
+    #include <fcntl.h>
+    #include <pthread.h>
+    #include <sys/file.h>
+    #include <sys/syscall.h>
+    #include <sys/wait.h>
+    #include <unistd.h>
+
+namespace
+{
+    std::atomic<bool> failFdopen{false};
+}  // namespace
+
+extern "C" FILE* __real_fdopen(int descriptor, const char* mode);
+extern "C" FILE* __wrap_fdopen(int descriptor, const char* mode)
+{
+    if (failFdopen.load())
+    {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    return __real_fdopen(descriptor, mode);
+}
+#endif
 
 namespace
 {
@@ -322,3 +353,214 @@ TEST_CASE("The diagnostic scope is per thread, counted and restored during unwin
     CHECK(seen == 0);
     CHECK(Emergency::Active());
 }
+
+TEST_CASE("Unique ids are reused after release", "[utilities][ids]")
+{
+    UniqueIdProvider<unsigned> provider(10);
+    const auto first  = provider.Acquire();
+    const auto second = provider.Acquire();
+    CHECK(first == 10);
+    CHECK(second == 11);
+    provider.Release(first);
+    CHECK(provider.Acquire() == first);
+    CHECK(provider.Acquire() == 12);
+    provider.Release(second);
+    CHECK_THROWS_AS(provider.Release(second), std::logic_error);
+}
+
+TEST_CASE("NativeFile operations on an unopened file fail with system errors", "[utilities][file]")
+{
+    NativeFile file;
+    CHECK_THROWS_AS(file.LockExclusive(), std::system_error);
+    CHECK_FALSE(file);
+}
+
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+TEST_CASE("NativeFile protected open fails while an exclusive lock is held", "[utilities][file]")
+{
+    TempFolder folder;
+    const auto path = folder.path / "protected";
+    {
+        auto created = NativeFile::Open(path, NativeFile::Access::Append, NativeFile::Disposition::CreateNew);
+    }
+    const int holder = ::open(path.c_str(), O_RDWR);
+    REQUIRE(holder >= 0);
+    REQUIRE(::flock(holder, LOCK_EX | LOCK_NB) == 0);
+    CHECK_THROWS_AS((void) NativeFile::Open(path, NativeFile::Access::Read, NativeFile::Disposition::OpenExisting,
+                                            NativeFile::Protection::PreventRemoval),
+                    std::system_error);
+    CHECK(::flock(holder, LOCK_UN) == 0);
+    CHECK(::close(holder) == 0);
+    auto opened = NativeFile::Open(path, NativeFile::Access::Read, NativeFile::Disposition::OpenExisting,
+                                   NativeFile::Protection::PreventRemoval);
+    CHECK(opened);
+}
+
+TEST_CASE("NativeFile ReleaseAsStream reports stream creation failure", "[utilities][file]")
+{
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+    TempFolder folder;
+    auto file = NativeFile::Open(folder.path / "stream", NativeFile::Access::Append,
+                                  NativeFile::Disposition::CreateNew);
+    failFdopen.store(true);
+    CHECK_THROWS_AS((void) file.ReleaseAsStream(), std::system_error);
+    failFdopen.store(false);
+    CHECK_FALSE(file);
+#endif
+}
+
+TEST_CASE("StartThread runs its task on a worker", "[utilities][thread]")
+{
+    std::atomic<int> value{0};
+    auto worker = StartThread([&] { value.store(42); });
+    worker.join();
+    CHECK(value.load() == 42);
+}
+
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+TEST_CASE("StartThread task exception invokes the terminate handler", "[utilities][thread]")
+{
+    static std::atomic<bool> handlerCalled{false};
+    handlerCalled.store(false);
+    const auto previous = std::get_terminate();
+    std::set_terminate(
+        []
+        {
+            handlerCalled.store(true);
+            // End only this worker thread: pthread_exit's forced unwind would cross
+            // std::terminate's noexcept boundary and abort on some libstdc++ versions.
+            syscall(SYS_exit, 0);
+            ::_exit(3);
+        });
+    auto worker = StartThread([] { throw std::runtime_error("worker failure"); });
+    worker.detach();
+    while (!handlerCalled.load())
+        std::this_thread::yield();
+    std::set_terminate(previous);
+    CHECK(handlerCalled.load());
+}
+#endif
+
+TEST_CASE("Thread task exception terminates the process", "[utilities][thread]")
+{
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0)
+    {
+        std::signal(SIGABRT, SIG_DFL);
+        auto worker = StartThread([] { throw std::runtime_error("worker failure"); });
+        worker.join();
+        _exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFSIGNALED(status));
+    CHECK(WTERMSIG(status) == SIGABRT);
+}
+
+TEST_CASE("Emergency nested write during a blocked write is dropped", "[utilities][emergency]")
+{
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0)
+    {
+        static std::atomic<bool> nestedAttempted{false};
+        const auto onSignal = [](int) {
+            Emergency::Write("nested\n");
+            nestedAttempted.store(true);
+        };
+        struct sigaction action {};
+        action.sa_handler = onSignal;
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = SA_RESTART;
+        if (::sigaction(SIGUSR1, &action, nullptr) != 0)
+            _exit(2);
+        int pipeFds[2]{};
+        if (::pipe(pipeFds) != 0)
+            _exit(3);
+        const int flags = ::fcntl(pipeFds[1], F_GETFL);
+        ::fcntl(pipeFds[1], F_SETPIPE_SZ, 4096);
+        ::fcntl(pipeFds[1], F_SETFL, flags | O_NONBLOCK);
+        std::array<char, 4096> chunk{};
+        while (::write(pipeFds[1], chunk.data(), chunk.size()) > 0)
+        {
+        }
+        ::fcntl(pipeFds[1], F_SETFL, flags);
+        Emergency::AdoptDescriptor(static_cast<std::uintptr_t>(pipeFds[1]) + 1);
+        std::thread writer([] { Emergency::Write("outer message that blocks on the full pipe\n"); });
+        std::this_thread::sleep_for(200ms);
+        pthread_kill(writer.native_handle(), SIGUSR1);
+        std::this_thread::sleep_for(200ms);
+        const int readFlags = ::fcntl(pipeFds[0], F_GETFL);
+        ::fcntl(pipeFds[0], F_SETFL, readFlags | O_NONBLOCK);
+        std::string drained;
+        std::array<char, 4096> buffer{};
+        ssize_t count = 0;
+        const auto drain = [&] {
+            while ((count = ::read(pipeFds[0], buffer.data(), buffer.size())) > 0)
+                drained.append(buffer.data(), static_cast<std::size_t>(count));
+        };
+        drain();
+        writer.join();
+        drain();
+        const bool attempted = nestedAttempted.load();
+        const bool nestedSeen = drained.find("nested") != std::string::npos;
+        const bool outerSeen  = drained.find("outer message") != std::string::npos;
+        _exit(attempted && !nestedSeen && outerSeen ? 0 : 4);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Emergency nested write during a blocked write is dropped in-process", "[utilities][emergency]")
+{
+    static std::atomic<bool> nestedAttempted{false};
+    nestedAttempted.store(false);
+    struct sigaction action {};
+    action.sa_handler = [](int) {
+        Emergency::Write("nested\n");
+        nestedAttempted.store(true);
+    };
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    struct sigaction previous {};
+    REQUIRE(::sigaction(SIGUSR1, &action, &previous) == 0);
+    int pipeFds[2]{};
+    REQUIRE(::pipe(pipeFds) == 0);
+    const int flags = ::fcntl(pipeFds[1], F_GETFL);
+    CHECK(::fcntl(pipeFds[1], F_SETPIPE_SZ, 4096) == 4096);
+    CHECK(::fcntl(pipeFds[1], F_SETFL, flags | O_NONBLOCK) == 0);
+    std::array<char, 4096> chunk{};
+    while (::write(pipeFds[1], chunk.data(), chunk.size()) > 0)
+    {
+    }
+    CHECK(::fcntl(pipeFds[1], F_SETFL, flags) == 0);
+    Emergency::AdoptDescriptor(static_cast<std::uintptr_t>(pipeFds[1]) + 1);
+    std::thread writer([] { Emergency::Write("outer message that blocks on the full pipe\n"); });
+    std::this_thread::sleep_for(200ms);
+    pthread_kill(writer.native_handle(), SIGUSR1);
+    std::this_thread::sleep_for(200ms);
+    const int readFlags = ::fcntl(pipeFds[0], F_GETFL);
+    ::fcntl(pipeFds[0], F_SETFL, readFlags | O_NONBLOCK);
+    std::string drained;
+    std::array<char, 4096> buffer{};
+    ssize_t count = 0;
+    const auto drain = [&] {
+        while ((count = ::read(pipeFds[0], buffer.data(), buffer.size())) > 0)
+            drained.append(buffer.data(), static_cast<std::size_t>(count));
+    };
+    drain();
+    writer.join();
+    drain();
+    ::sigaction(SIGUSR1, &previous, nullptr);
+    Emergency::AdoptDescriptor(0);
+    ::close(pipeFds[0]);
+    ::close(pipeFds[1]);
+    CHECK(nestedAttempted.load());
+    CHECK(drained.find("nested") == std::string::npos);
+    CHECK(drained.find("outer message") != std::string::npos);
+}
+#endif
