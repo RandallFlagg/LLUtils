@@ -157,6 +157,21 @@ int main(int argc, char** argv)
         std::fflush(stdout);
         return inherited ? 1 : 0;
     }
+    if (mode == "rename-fail")
+    {
+        try
+        {
+            const LLUtils::FileLogSink sink(LLUtils::LogFileOptions{.path = folder / "viewer", .rotationBytes = 32});
+            (void) sink;
+            return 9;
+        }
+        catch (const std::filesystem::filesystem_error&)
+        {
+            std::fputs("rename failed\n", stdout);
+            std::fflush(stdout);
+            return 0;
+        }
+    }
     LLUtils::LoggerOptions options;
     options.emergencyPath = folder / "emergency";
     options.sinks.push_back({std::make_shared<LLUtils::FileLogSink>(

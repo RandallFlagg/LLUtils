@@ -10,6 +10,7 @@ add_executable(tests_logging
     TestLoggingLazy.cpp
     TestLoggingProcess.cpp
     OtherTranslationUnit.cpp
+    ../Support/AllocFailure.cpp
 )
 target_link_libraries(tests_logging PRIVATE Catch2::Catch2WithMain LLUtils::LLUtils Threads::Threads)
 add_executable(tests_logging_process FailureProcess.cpp)
@@ -30,3 +31,10 @@ set_target_properties(tests_logging tests_logging_process tests_logging_benchmar
 )
 add_test(NAME llutils.logging COMMAND tests_logging --reporter compact)
 set_tests_properties(llutils.logging PROPERTIES LABELS "LLUtils;Logging")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(llutils_rename_fail_shim SHARED RenameFailShim.cpp)
+    add_dependencies(tests_logging llutils_rename_fail_shim)
+    target_link_libraries(llutils_rename_fail_shim PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_definitions(tests_logging PRIVATE LLUTILS_RENAME_FAIL_SHIM="$<TARGET_FILE:llutils_rename_fail_shim>")
+endif()

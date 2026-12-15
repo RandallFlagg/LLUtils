@@ -39,7 +39,11 @@ namespace
     thread_local std::shared_future<void>* sharedLockResume = nullptr;
 }  // namespace
 
+#if defined(__GLIBC__)
 extern "C" int flock(int descriptor, int operation) noexcept
+#else
+extern "C" int flock(int descriptor, int operation)
+#endif
 {
     if ((operation & LOCK_SH) != 0 && sharedLockEntered != nullptr)
     {
@@ -201,3 +205,58 @@ TEST_CASE("Retention cleanup preserves emergency files and unrelated files", "[l
     CHECK(content == "emergency retained");
     CHECK(std::filesystem::exists(legacy));
 }
+
+TEST_CASE("File sink rejects invalid settings", "[logging][file]")
+{
+    TempFolder folder;
+    CHECK_THROWS_AS(FileLogSink(LogFileOptions{.path = "", .rotationBytes = 16}), std::invalid_argument);
+    CHECK_THROWS_AS(FileLogSink(LogFileOptions{.path = folder.path / "app", .rotationBytes = 0}),
+                    std::invalid_argument);
+}
+
+TEST_CASE("File sink normalizes every line ending to CRLF", "[logging][file]")
+{
+    TempFolder folder;
+    FileLogSink sink(LogFileOptions{.path = folder.path / "app", .rotationBytes = 1 << 20});
+    const LogRecord record;
+    REQUIRE(sink.Write({record, "a\r\nb\rc\n", false, false}));
+    REQUIRE(sink.Flush());
+    std::filesystem::path segment;
+    for (const auto& entry : std::filesystem::directory_iterator(folder.path))
+        if (entry.path().extension() == ".log")
+            segment = entry.path();
+    REQUIRE_FALSE(segment.empty());
+    CHECK(ReadFile(segment) == "a\r\nb\r\nc\r\n\r\n");
+}
+
+#ifndef _WIN32
+TEST_CASE("File sink rotation reports a failed close", "[logging][file]")
+{
+    TempFolder folder;
+    FileLogSink sink(LogFileOptions{.path = folder.path / "app", .rotationBytes = 16});
+    const LogRecord record;
+    REQUIRE(sink.Write({record, "12345678", false, false}));
+    int segmentDescriptor = -1;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd"))
+    {
+        std::error_code error;
+        const auto target = std::filesystem::read_symlink(entry.path(), error);
+        if (!error && target.string().starts_with(folder.path.string()) && target.extension() == ".log")
+            segmentDescriptor = std::stoi(entry.path().filename().string());
+    }
+    REQUIRE(segmentDescriptor >= 0);
+    REQUIRE(::close(segmentDescriptor) == 0);
+    CHECK_FALSE(sink.Write({record, "abcdefgh", false, false}));
+}
+#endif
+
+#if defined(LLUTILS_RENAME_FAIL_SHIM)
+TEST_CASE("File sink propagates segment publication failure", "[logging][file]")
+{
+    TempFolder folder;
+    const auto helper = std::filesystem::path(PlatformUtility::GetExePath()).parent_path() / "tests_logging_process";
+    const auto command = "LLUTILS_FAIL_RENAME=1 LD_PRELOAD=\"" + std::string(LLUTILS_RENAME_FAIL_SHIM) + "\" \"" +
+                         helper.string() + "\" rename-fail \"" + folder.path.string() + "\"";
+    CHECK(std::system(command.c_str()) == 0);
+}
+#endif
