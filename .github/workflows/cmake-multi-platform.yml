@@ -17,7 +17,6 @@ jobs:
         job_name:
           - linux-gcc
           - linux-clang
-          - linux-mingw
           - windows-msvc-ansi
           - windows-clang-unicode
         build_type: [Release]
@@ -47,12 +46,6 @@ jobs:
             tests_unicode: 'OFF'
             mingw: false
 
-          - job_name: linux-mingw
-            os: ubuntu-latest
-            cpp_compiler: x86_64-w64-mingw32-g++
-            tests_unicode: 'OFF'
-            mingw: true
-
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,7 +53,7 @@ jobs:
           fetch-depth: 1
 
       - name: Install MinGW (only if mingw is true)
-        if: matrix.mingw == true
+        if: matrix.mingw == true && matrix.container == ''
         run: |
           sudo apt-get update
           sudo apt-get install -y mingw-w64
@@ -71,7 +64,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DLLUTILS_BUILD_TESTS=ON
           -DLLUTILS_TESTS_UNICODE=${{ matrix.tests_unicode }}
-          ${{ matrix.toolset && format('-T {0}', matrix.toolset) || format('-DCMAKE_CXX_COMPILER={0}', matrix.cpp_compiler) }}
+          ${{ matrix.musl && format('-DCMAKE_C_COMPILER={0} -DCMAKE_CXX_COMPILER={1}', matrix.c_compiler, matrix.cxx_compiler) || (matrix.toolset && format('-T {0}', matrix.toolset) || format('-DCMAKE_CXX_COMPILER={0}', matrix.cpp_compiler)) }}
           ${{ matrix.mingw && '-DCMAKE_TOOLCHAIN_FILE=mingw-w64-x86_64.cmake' || '' }}
 
       - name: Build
@@ -80,3 +73,226 @@ jobs:
       - name: Run LLUtils tests
         if: matrix.mingw == false
         run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure -L LLUtils
+
+  build-linux-mingw:
+    name: linux-mingw
+    runs-on: ubuntu-latest
+
+    container:
+      image: ghcr.io/openimageviewer/openimageviewer/oiv-builder-arch:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Show container
+        run: |
+          echo "Running inside container: ghcr.io/openimageviewer/openimageviewer/oiv-builder-arch:latest"
+
+      - name: Configure CMake
+        run: >
+          cmake -G Ninja
+          -S "$GITHUB_WORKSPACE"
+          -B "$GITHUB_WORKSPACE/build"
+          -DCMAKE_BUILD_TYPE=Release
+          -DLLUTILS_BUILD_TESTS=ON
+          -DLLUTILS_TESTS_UNICODE=OFF
+          -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/mingw-w64-x86_64.cmake"
+
+      - name: Build
+        run: cmake --build "$GITHUB_WORKSPACE/build" -- -j$(nproc)
+
+  build-linux-musl:
+    name: linux-musl-${{ matrix.compiler_name }}
+    runs-on: ubuntu-latest
+
+    container:
+      image: alpine:latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler_name: gcc
+            c_compiler: gcc
+            cxx_compiler: g++
+          - compiler_name: clang
+            c_compiler: clang
+            cxx_compiler: clang++
+
+    steps:
+      - name: Install git (needed by checkout in container)
+        run: apk add --no-cache git
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: apk add --no-cache build-base cmake ninja clang binutils
+
+      - name: Configure CMake
+        run: >
+          cmake -G Ninja -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DLLUTILS_BUILD_TESTS=ON
+          -DLLUTILS_TESTS_UNICODE=OFF
+          -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx_compiler }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Verify musl runtime linkage
+        run: |
+          echo "Verifying test binaries link against musl libc (not glibc)..."
+          find build -type f -name 'tests_*' | while IFS= read -r bin; do
+            [ -x "$bin" ] || continue
+            file "$bin" | grep -q ELF || continue
+            interp="$(readelf -l "$bin" 2>/dev/null | grep 'INTERP' | head -1 || true)"
+            case "$interp" in
+              *ld-musl*) echo "$bin: MUSL ($interp)" ;;
+              *ld-linux*) echo "$bin: GLIBC (UNEXPECTED) -> $interp" && exit 1 ;;
+              *) echo "$bin: no interpreter detected" ;;
+            esac
+          done
+          echo "All test executables verified against musl dynamic linker."
+
+      - name: Run LLUtils tests
+        run: ctest --test-dir build --output-on-failure -L LLUtils
+
+  coverage-linux:
+    name: linux-coverage
+    runs-on: ubuntu-latest
+
+    container:
+      image: alpine:latest
+
+    steps:
+      - name: Install git (needed by checkout in container)
+        run: apk add --no-cache git
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install toolchain
+        run: apk add --no-cache build-base cmake ninja lcov gzip
+
+      - name: Configure CMake
+        run: >
+          cmake -G Ninja -S . -B build-coverage
+          -DCMAKE_BUILD_TYPE=Debug
+          -DLLUTILS_BUILD_TESTS=ON
+          -DCMAKE_C_FLAGS=--coverage
+          -DCMAKE_CXX_FLAGS=--coverage
+          -DCMAKE_EXE_LINKER_FLAGS=--coverage
+          -DCMAKE_SHARED_LINKER_FLAGS=--coverage
+
+      - name: Build
+        run: cmake --build build-coverage
+
+      - name: Run LLUtils tests
+        run: ctest --test-dir build-coverage --output-on-failure -L LLUtils
+
+      - name: Generate coverage summary
+        run: |
+          lcov --ignore-errors mismatch,gcov,inconsistent,negative,source --capture --directory build-coverage --output-file coverage.info
+          lcov --ignore-errors mismatch,gcov,inconsistent,negative,source --remove coverage.info '/usr/*' '*/_deps/*' '*/build-coverage/*' '*/Tests/*' --output-file coverage-final.info
+          {
+            echo '## Coverage (gcov/lcov, Linux, Debug)'
+            echo '```'
+            lcov --summary coverage-final.info 2>/dev/null | grep -iE 'source files|lines|functions'
+            echo '```'
+            echo '### PlatformUtility.h'
+            echo '```'
+            lcov --ignore-errors mismatch,gcov,inconsistent,negative --extract coverage-final.info "$GITHUB_WORKSPACE/Include/LLUtils/PlatformUtility.h" --output-file coverage-platformutility.info >/dev/null 2>&1 || true
+            lcov --list coverage-platformutility.info 2>/dev/null | grep -E 'PlatformUtility|Total' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate coverage HTML report
+        run: genhtml coverage-final.info --title "LLUtils coverage" --legend --output-directory coverage-html
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage-html
+            coverage-final.info
+
+      - name: Enforce 100% library line coverage
+        run: |
+          lines_total=0
+          lines_hit=0
+          while IFS=: read -r key value; do
+            case "$key" in
+              LF) lines_total=$((lines_total + value)) ;;
+              LH) lines_hit=$((lines_hit + value)) ;;
+            esac
+          done < coverage-final.info
+          if [ "$lines_total" -eq 0 ] || [ "$lines_hit" -ne "$lines_total" ]; then
+            echo "::error::Library line coverage is $lines_hit/$lines_total; 100% lines are required"
+            exit 1
+          fi
+
+  coverage-windows:
+    name: windows-coverage
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Ensure OpenCppCoverage
+        run: |
+          if (!(Get-Command OpenCppCoverage -ErrorAction SilentlyContinue)) {
+            choco install opencppcoverage -y --no-progress
+          }
+
+      - name: Configure CMake
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DLLUTILS_BUILD_TESTS=ON
+          -DLLUTILS_TESTS_UNICODE=OFF
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Run LLUtils tests under OpenCppCoverage
+        run: |
+          & "$env:ProgramFiles\OpenCppCoverage\OpenCppCoverage.exe" --sources Include --cover_children --export_type html:coverage-html --export_type cobertura:coverage.xml -- ctest --test-dir build -C Release --output-on-failure -L LLUtils
+
+      - name: Generate coverage summary
+        run: |
+          try {
+            [xml]$coverage = Get-Content coverage.xml
+            $root = $coverage.coverage
+            $lines = "{0} ({1} of {2})" -f ([math]::Round([double]$root.'line-rate' * 100, 1)), $root.'lines-covered', $root.'lines-valid'
+            @(
+              '## Coverage (OpenCppCoverage, Windows)'
+              ''
+              "- Lines: $lines"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } catch {
+            "Failed to summarize coverage.xml: $_" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-windows-report
+          path: |
+            coverage-html
+            coverage.xml
