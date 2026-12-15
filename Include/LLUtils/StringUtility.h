@@ -149,7 +149,7 @@ namespace LLUtils
                 start = delimiter == string_type::npos ? s.size() : delimiter + 1;
             }
             return result;
-        }
+        }  // LCOV_EXCL_LINE -- gcov never credits the closing brace of a return-terminated function
 
         // Strings and views preserve embedded NULs, while pointers end at the first NUL.
         // Conversion between byte and wide strings rejects malformed Unicode. Identity and

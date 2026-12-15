@@ -253,11 +253,12 @@ namespace LLUtils
                         return record.operationId.value ? number(record.operationId.value) : "-";
                     case Field::Sequence:
                         return record.sequence ? number(record.sequence) : "-";
-                    case Field::Date:
-                    case Field::Time:
-                        break;  // Rendered directly into the output buffer.
+                    // Date/Time never reach Value: RenderInto intercepts them for Calendar.
+                    case Field::Date:   // LCOV_EXCL_LINE
+                    case Field::Time:   // LCOV_EXCL_LINE
+                        break;          // LCOV_EXCL_LINE
                 }
-                return {};
+                return {};              // LCOV_EXCL_LINE
             }
             LogTextFormat fFormat;     // Original settings used for sharing equivalent compiled layouts.
             std::vector<Part> fParts;  // Parsed tokens in rendering order.

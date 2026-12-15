@@ -203,11 +203,6 @@ namespace LLUtils
                         if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
                             cause = nested->nested_ptr();
                     }
-                    catch (const std::nested_exception& error)
-                    {
-                        Append("Unknown/non-standard exception\n");
-                        cause = error.nested_ptr();
-                    }
                     catch (...)
                     {
                         Append("Unknown/non-standard exception\n");

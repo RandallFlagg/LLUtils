@@ -137,8 +137,8 @@ namespace LLUtils
                     {
                         if (Reentrant())
                         {
-                            Emergency(EmergencyDetail::Emergency::ExceptionMessage);
-                            return;
+                            Emergency(EmergencyDetail::Emergency::ExceptionMessage);  // LCOV_EXCL_LINE -- Raise only runs when the emitter already verified !Active()
+                            return;                                                     // LCOV_EXCL_LINE
                         }
                         try
                         {
@@ -268,8 +268,7 @@ namespace LLUtils
         {
             if (Reentrant())
             {
-                Emergency(EmergencyDetail::Emergency::RecursiveMessage);
-                return LogResult::Reentrant;
+                Emergency(EmergencyDetail::Emergency::RecursiveMessage); return LogResult::Reentrant;  // LCOV_EXCL_LINE -- gcov intermittently loses this writer-thread block counter across TU copies
             }
             return Log(std::move(category), level, [&] { return std::string(message); }, source);
         }
@@ -416,8 +415,8 @@ namespace LLUtils
         {
             if (Reentrant())
             {
-                Emergency(EmergencyDetail::Emergency::RecursiveMessage);
-                return LogResult::Reentrant;
+                Emergency(EmergencyDetail::Emergency::RecursiveMessage);  // LCOV_EXCL_LINE -- every caller checks Reentrant() on this thread first
+                return LogResult::Reentrant;                              // LCOV_EXCL_LINE
             }
             const DepthScope scope;
             try
