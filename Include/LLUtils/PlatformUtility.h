@@ -38,7 +38,7 @@ SOFTWARE.
 #include <ShlObj.h>
 #include <DbgHelp.h>
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
-#include <execinfo.h> /* backtrace, backtrace_symbols */
+#include <unwind.h>     // for _Unwind_Backtrace
 #include <dlfcn.h>    // for dladdr
 #include <cxxabi.h>   // for __cxa_demangle
 #include <sys/resource.h>
@@ -76,7 +76,10 @@ namespace LLUtils
         {
             std::array<char, 128> buffer;
             std::string result;
-            std::shared_ptr<FILE> pipe(popen(cmd.c_str(), "r"), pclose);
+            std::shared_ptr<FILE> pipe(popen(cmd.c_str(), "r"), [](FILE* stream) {
+                if (stream != nullptr)
+                    pclose(stream);
+            });
             if (!pipe)
                 throw std::runtime_error("popen() failed!");
             while (!feof(pipe.get()))
@@ -134,7 +137,21 @@ namespace LLUtils
             const auto frames = CaptureStackBackTrace(0, static_cast<DWORD>(addresses.size()), addresses.data(),
                                                       nullptr);
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
-            const auto frames = backtrace(addresses.data(), static_cast<int>(addresses.size()));
+            struct FrameCollector
+            {
+                void** addresses     = nullptr;
+                std::size_t count    = 0;
+                std::size_t capacity = 0;
+            };
+            const auto collectFrame = [](_Unwind_Context* context, void* arg) -> _Unwind_Reason_Code {
+                auto* collector = static_cast<FrameCollector*>(arg);
+                if (collector->count < collector->capacity)
+                    collector->addresses[collector->count++] = reinterpret_cast<void*>(_Unwind_GetIP(context));
+                return collector->count >= collector->capacity ? _URC_END_OF_STACK : _URC_NO_REASON;
+            };
+            FrameCollector collector{addresses.data(), 0, addresses.size()};
+            _Unwind_Backtrace(collectFrame, &collector);
+            const auto frames = static_cast<int>(collector.count);
 #else
             constexpr int frames = 0;
 #endif
