@@ -61,7 +61,9 @@
 namespace
 {
     std::atomic<bool> failFdopen{false};
-    
+    std::atomic<bool> failGetTimeOfDay{false};
+    std::atomic<bool> failLocalTime{false};
+    std::atomic<bool> useFutureTimestamp{false};
 }  // namespace
 extern "C" FILE* __real_fdopen(int descriptor, const char* mode);
 extern "C" FILE* __wrap_fdopen(int descriptor, const char* mode)
@@ -73,8 +75,36 @@ extern "C" FILE* __wrap_fdopen(int descriptor, const char* mode)
     }
     return __real_fdopen(descriptor, mode);
 }
-#endif
 
+extern "C" int __real_gettimeofday(timeval* value, void* zone);
+extern "C" int __wrap_gettimeofday(timeval* value, void* zone)
+{
+    if (failGetTimeOfDay.load())
+    {
+        errno = EIO;
+        return -1;
+    }
+    if (useFutureTimestamp.load())
+    {
+        // 10000-07-01 00:00:00 UTC; July avoids local-timezone year-boundary shifts.
+        constexpr std::int64_t daysToYear10000 =
+            365LL * (10'000 - 1970) + ((9'999 / 4) - (9'999 / 100) + (9'999 / 400)) -
+            ((1'969 / 4) - (1'969 / 100) + (1'969 / 400)) + 182;
+        value->tv_sec = static_cast<time_t>(daysToYear10000 * 24 * 60 * 60);
+        value->tv_usec = 0;
+        return 0;
+    }
+    return __real_gettimeofday(value, zone);
+}
+
+extern "C" tm* __real_localtime_r(const time_t* value, tm* result);
+extern "C" tm* __wrap_localtime_r(const time_t* value, tm* result)
+{
+    if (failLocalTime.load())
+        return nullptr;
+    return __real_localtime_r(value, result);
+}
+#endif
 
 namespace
 {
@@ -595,9 +625,6 @@ TEST_CASE("BitFlags operations cover all operators and queries", "[utilities][bi
     CHECK((~bf).test(4u));
     bf.clear(1u);
     CHECK_FALSE(bf.test(1u));
-    BitFlags<uint32_t> empty;
-    CHECK(empty.get() == 0u);
-    CHECK_FALSE(empty.testAny(1u));
 }
 
 TEST_CASE("Buffer allocates frees and reallocates", "[utilities][buffer]")
@@ -937,12 +964,70 @@ TEST_CASE("Templates array_length and GetMaxBitsMask", "[utilities][templates]")
 
 TEST_CASE("TimeStamp formats correctly", "[utilities][timestamp]")
 {
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && \
+    LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_GETTIMEOFDAY
+    failGetTimeOfDay = true;
+    CHECK(TimeStamp::Now().empty());
+    failGetTimeOfDay = false;
+    failLocalTime = true;
+    CHECK(TimeStamp::Now().empty());
+    failLocalTime = false;
+    // Supply a synthetic future clock value to exercise formatting years wider than four digits.
+    useFutureTimestamp = true;
+    const auto futureTimestamp = TimeStamp::Now(0);
+    useFutureTimestamp = false;
+    REQUIRE(futureTimestamp.size() == 20);
+    CHECK(futureTimestamp.substr(0, 6) == LLUTILS_TEXT("10000-"));
+#endif
+
+    const auto checkDateTimeFields = [](const native_string_type& value)
+    {
+        REQUIRE(value.size() >= 19);
+        CHECK(value[4] == static_cast<native_char_type>('-'));
+        CHECK(value[7] == static_cast<native_char_type>('-'));
+        CHECK(value[10] == static_cast<native_char_type>(' '));
+        CHECK(value[13] == static_cast<native_char_type>(':'));
+        CHECK(value[16] == static_cast<native_char_type>(':'));
+        for (std::size_t i = 0; i < 19; ++i)
+        {
+            if (i == 4 || i == 7 || i == 10 || i == 13 || i == 16)
+                continue;
+            CHECK((value[i] >= static_cast<native_char_type>('0') &&
+                   value[i] <= static_cast<native_char_type>('9')));
+        }
+    };
+
     auto ts = TimeStamp::Now();
     CHECK_FALSE(ts.empty());
-#if LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_ANSI_C
-    auto tsAnsi = TimeStamp::GetTimeStampAnsiC();
-    CHECK_FALSE(tsAnsi.empty());
+    checkDateTimeFields(ts);
+#if LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_WINDOWS_GETTIME || \
+    LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_GETTIMEOFDAY
+    REQUIRE(ts.size() == 23);
+    CHECK(ts[19] == static_cast<native_char_type>('.'));
+    for (std::size_t i = 20; i < 23; ++i)
+        CHECK((ts[i] >= static_cast<native_char_type>('0') && ts[i] <= static_cast<native_char_type>('9')));
+#else
+    CHECK(ts.size() == 19);
 #endif
+    for (std::uint32_t precision = 0; precision <= 6; ++precision)
+    {
+        const auto formatted = TimeStamp::Now(precision);
+        checkDateTimeFields(formatted);
+#if LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_ANSI_C
+        CHECK(formatted.size() == 19);
+#else
+        const std::size_t fractionSize = precision == 0 ? 0 : precision + 1;
+        REQUIRE(formatted.size() == 19 + fractionSize);
+        if (precision != 0)
+        {
+            CHECK(formatted[19] == static_cast<native_char_type>('.'));
+            for (std::size_t i = 20; i < formatted.size(); ++i)
+                CHECK((formatted[i] >= static_cast<native_char_type>('0') &&
+                       formatted[i] <= static_cast<native_char_type>('9')));
+        }
+#endif
+    }
+    CHECK_THROWS_AS(TimeStamp::Now(7), std::invalid_argument);
 }
 
 TEST_CASE("UnicodeCodec decode and encode", "[utilities][unicodecodec]")

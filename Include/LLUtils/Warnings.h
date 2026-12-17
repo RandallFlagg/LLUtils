@@ -1,7 +1,9 @@
 #pragma once
 #include "Platform.h"
+// MSVC has no pragma for custom warning diagnostics, so its version prints a build message.
 #if defined(__GNUC__) || defined(__clang__)
     #define LLUTILS_DO_PRAGMA(X) _Pragma(#X)
+    #define LLUTILS_WARNING(text) LLUTILS_DO_PRAGMA(GCC warning text)
     #define LLUTILS_DISABLE_WARNING_PUSH           LLUTILS_DO_PRAGMA(GCC diagnostic push)
     #define LLUTILS_DISABLE_WARNING_POP            LLUTILS_DO_PRAGMA(GCC diagnostic pop) 
     #define LLUTILS_DISABLE_WARNING(warningName)   LLUTILS_DO_PRAGMA(GCC diagnostic ignored #warningName)
@@ -44,6 +46,7 @@
 
    // other warnings you want to deactivate... 
 #elif defined(_MSC_VER)
+#define LLUTILS_WARNING(text) __pragma(message(text))
 #define LLUTILS_DISABLE_WARNING_PUSH           __pragma(warning( push ))
 #define LLUTILS_DISABLE_WARNING_POP            __pragma(warning( pop )) 
 #define LLUTILS_DISABLE_WARNING(warningNumber) __pragma(warning( disable : warningNumber ))
@@ -78,6 +81,7 @@
 
 
 #else
+    #define LLUTILS_WARNING(text)
     #define DISABLE_WARNING_PUSH
     #define DISABLE_WARNING_POP
     #define DISABLE_WARNING_UNREFERENCED_FORMAL_PARAMETER
