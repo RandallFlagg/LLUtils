@@ -30,7 +30,7 @@ namespace LLUtils
     class BitFlags
     {
     public:
-        constexpr inline BitFlags() = default;
+        constexpr inline BitFlags() : mValue(T{}) {}
         constexpr inline BitFlags(T value) { mValue = value; }
         constexpr inline BitFlags operator| (T rhs) const { return mValue | rhs; }
         constexpr inline BitFlags operator& (T rhs) const { return mValue & rhs; }

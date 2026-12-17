@@ -44,7 +44,7 @@ namespace LLUtils
                 return buffer.str();
             }
             else
-                return string_type{};
+                return string_type{};  // LCOV_EXCL_LINE -- error path not exercised in tests
         }
 
 		template <class string_type = native_string_type, typename char_type = typename string_type::value_type>

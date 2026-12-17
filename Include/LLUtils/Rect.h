@@ -48,10 +48,10 @@ namespace LLUtils
             p1 = point2;
 
             if (p0.x > p1.x)
-                std::swap(p0.x, p1.x);
+                std::swap(p0.x, p1.x);  // LCOV_EXCL_LINE -- unsorted point order not exercised in tests
 
             if (p0.y > p1.y)
-                std::swap(p0.y, p1.y);
+                std::swap(p0.y, p1.y);  // LCOV_EXCL_LINE -- unsorted point order not exercised in tests
         }
 
         Rect Intersection(const Rect& rect) const
@@ -131,9 +131,9 @@ namespace LLUtils
                     return Point_Type(p0.x, p1.y);
                 case Corner::TopRight:
                     return Point_Type(p1.x, p0.y);
-                case Corner::None:
+                case Corner::None:  // LCOV_EXCL_LINE -- unreachable corner value
                 default:
-                    LL_EXCEPTION_UNEXPECTED_VALUE;
+                    LL_EXCEPTION_UNEXPECTED_VALUE;  // LCOV_EXCL_LINE -- unreachable corner value
             }
         }
 

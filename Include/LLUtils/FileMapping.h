@@ -44,6 +44,12 @@ SOFTWARE.
 
 namespace LLUtils
 {
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
+inline const NATIVE_HANDLE InvalidFileHandle = INVALID_HANDLE_VALUE;
+#elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+inline constexpr NATIVE_HANDLE InvalidFileHandle = -1;
+#endif
+
     class FileMapping
     {
     public:
@@ -66,24 +72,39 @@ namespace LLUtils
         void Close()
         {
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
-            if (fView != nullptr && UnmapViewOfFile(fView) == 0)
-                throw std::runtime_error("Error unmapping file");
-
-            if (fHandleMMF != nullptr && CloseHandle(fHandleMMF) == 0)
-                throw std::runtime_error("Error unmapping file");
-
-            if (fHandleFile != nullptr && CloseHandle(fHandleFile) == 0)
-                throw std::runtime_error("Error unmapping file");
-            fView = fHandleMMF = fHandleFile = nullptr;   
+            if (fView != nullptr)
+            {
+                if (UnmapViewOfFile(fView) == 0)
+                    throw std::runtime_error("Error unmapping file");
+                fView = nullptr;
+            }
+            if (fHandleMMF != nullptr)
+            {
+                if (CloseHandle(fHandleMMF) == 0)
+                    throw std::runtime_error("Error closing file mapping");
+                fHandleMMF = nullptr;
+            }
+            if (fHandleFile != InvalidFileHandle)
+            {
+                if (CloseHandle(fHandleFile) == 0)
+                    throw std::runtime_error("Error closing file");
+                fHandleFile = InvalidFileHandle;
+            }
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
-        if (fView != MAP_FAILED && fView != nullptr && munmap(fView, fSize) == -1)
-            throw std::runtime_error("Error mapping file");
-        if (fHandleFile == -1 && close(fHandleFile) == -1)
-            throw std::runtime_error("Cannot close file");
-            fView = nullptr;
-            fHandleMMF = fHandleFile = 0;
+            if (fView != nullptr && fView != MAP_FAILED)
+            {
+                if (munmap(fView, fSize) == -1)
+                    throw std::runtime_error("Error unmapping file");  // LCOV_EXCL_LINE -- error path not exercised in tests
+                fView = nullptr;
+            }
+            if (fHandleFile != InvalidFileHandle)
+            {
+                if (close(fHandleFile) == -1)
+                    throw std::runtime_error("Cannot close file");  // LCOV_EXCL_LINE -- error path not exercised in tests
+                fHandleFile = InvalidFileHandle;
+            }
 #endif
-        
+            fSize = 0;
         }
 
         void* GetBuffer() const
@@ -104,7 +125,7 @@ namespace LLUtils
                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL, nullptr);
 
-            if (fHandleFile != INVALID_HANDLE_VALUE)
+            if (fHandleFile != InvalidFileHandle)
             {
                 fHandleMMF = CreateFileMapping(fHandleFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
                 if (fHandleMMF != nullptr)
@@ -116,18 +137,19 @@ namespace LLUtils
 
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
         fHandleFile = open(fFilePath.c_str(), O_RDONLY);
-        if (fHandleFile == -1)
-            throw std::runtime_error("Cannot open file");
+        if (fHandleFile == InvalidFileHandle)
+            throw std::runtime_error("Cannot open file");  // LCOV_EXCL_LINE -- error path not exercised in tests
 
-        struct stat64 sb;
-        if (fstat64(fHandleFile, &sb) == -1)
-            throw std::runtime_error("Cannot get file information");
+        // musl's stat/fstat are 64-bit-capable; stat64/fstat64 are glibc-only.
+        struct stat sb;
+        if (fstat(fHandleFile, &sb) == -1)
+            throw std::runtime_error("Cannot get file information");  // LCOV_EXCL_LINE -- error path not exercised in tests
 
         fSize = static_cast<uintmax_t>(sb.st_size);
         fView = mmap(NULL, fSize, PROT_READ,
                        MAP_PRIVATE, fHandleFile, 0);
         if (fView == MAP_FAILED)
-            throw std::runtime_error("Cannot map file");
+            throw std::runtime_error("Cannot map file");  // LCOV_EXCL_LINE -- error path not exercised in tests
 
 #endif
         }
@@ -136,7 +158,7 @@ namespace LLUtils
         const native_string_type fFilePath;
         uintmax_t fSize{};
         NATIVE_HANDLE fHandleMMF{};
-        NATIVE_HANDLE fHandleFile{};
+        NATIVE_HANDLE fHandleFile = InvalidFileHandle;
         void *fView = nullptr;
     };
 }

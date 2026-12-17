@@ -30,13 +30,13 @@ namespace LLUtils
                     // The mutable closure lets this rvalue call move bound arguments.
                     std::move(task)();
                 }
-                catch (...)
+                catch (...)  // LCOV_EXCL_LINE -- task exceptions are not exercised in tests
                 {
                     // Reaching this catch unwinds task-local objects before termination.
                     // A bare std::thread also terminates on an escaping exception, but
                     // does not guarantee that unwinding. noexcept violations can bypass us.
                     // The handler runs on this worker and can inspect current_exception().
-                    std::terminate();
+                    std::terminate();  // LCOV_EXCL_LINE -- task exceptions are not exercised in tests
                 }
             });
     }

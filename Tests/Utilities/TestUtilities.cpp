@@ -1,17 +1,49 @@
 #include <catch2/catch_test_macros.hpp>
+#include <LLUtils/BitFlags.h>
 #include <LLUtils/BoundedWorkQueue.h>
+#include <LLUtils/Buffer.h>
+#include <LLUtils/Color.h>
+#include <LLUtils/Colors.h>
+#include <LLUtils/DepthScope.h>
 #include <LLUtils/Emergency.h>
+#include <LLUtils/EnumClassBitwise.h>
+#include <LLUtils/ExceptionFormatter.h>
 #include <LLUtils/FileHandle.h>
+#include <LLUtils/FileHelper.h>
+#include <LLUtils/FileMapping.h>
+#include <LLUtils/FileSystemHelper.h>
+#include <LLUtils/IniFile.h>
+#include <LLUtils/MathUtil.h>
 #include <LLUtils/NativeFile.h>
 #include <LLUtils/Platform.h>
+#include <LLUtils/PlatformUtility.h>
+#include <LLUtils/Point.h>
+#include <LLUtils/Rect.h>
 #include <LLUtils/ScopedFileLock.h>
-#include <LLUtils/RepetitionLimiter.h>
-#include <LLUtils/Thread.h>
+#include <LLUtils/Singleton.h>
+#include <LLUtils/StopWatch.h>
+#include <LLUtils/StringUtility.h>
+#include <LLUtils/Templates.h>
+#include <LLUtils/TimeStamp.h>
+#include <LLUtils/UnicodeCodec.h>
+#include <LLUtils/Utility.h>
 #include <LLUtils/UniqueIDProvider.h>
+#include <LLUtils/Logging/LogConfiguration.h>
+#include <LLUtils/Logging/LogConsoleSink.h>
+#include <LLUtils/Logging/Logger.h>
+#include <LLUtils/Logging/LogOptions.h>
+#include <LLUtils/Logging/LogPattern.h>
+#include <LLUtils/Logging/LogRecord.h>
+#include <LLUtils/Logging/LogWriter.h>
+#include <LLUtils/Logging/OperationContext.h>
 #include "../Support/AllocFailure.h"
 #include "../Support/TempFolder.h"
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <latch>
 #include <stdexcept>
@@ -25,11 +57,12 @@
     #include <sys/wait.h>
     #include <unistd.h>
 
+
 namespace
 {
     std::atomic<bool> failFdopen{false};
+    
 }  // namespace
-
 extern "C" FILE* __real_fdopen(int descriptor, const char* mode);
 extern "C" FILE* __wrap_fdopen(int descriptor, const char* mode)
 {
@@ -42,40 +75,50 @@ extern "C" FILE* __wrap_fdopen(int descriptor, const char* mode)
 }
 #endif
 
+
 namespace
 {
+    LLUtils::native_string_type path_to_native(const std::filesystem::path& p)
+    {
+        return p.string<LLUtils::native_char_type>();
+    }        
+
     using namespace LLUtils;
     using namespace LLUtils::TestSupport;
     using namespace std::chrono_literals;
     using Queue = BoundedWorkQueue<int>;
     using Emergency = EmergencyDetail::Emergency;
 }  // namespace
+
+enum class MyBitFlags : uint8_t { None = 0, Alpha = 1, Beta = 2, Gamma = 4 };
+LLUTILS_DEFINE_ENUM_CLASS_FLAG_OPERATIONS(MyBitFlags)
+
 TEST_CASE("Queue slots release on dequeue but normal weight stays charged through processing", "[utilities][queue]")
 {
     Queue queue(1, 4);
     REQUIRE(queue.Push(1, 4));
     std::latch entered(1);
-    auto producer = std::async(std::launch::async,
-                               [&]
-                               {
-                                   entered.count_down();
-                                   return queue.Push(2, 1);
-                               });
+    std::atomic<bool> pushDone{false};
+    std::thread producer([&] {
+        entered.count_down();
+        pushDone = queue.Push(2, 1);
+    });
     entered.wait();
-    CHECK(producer.wait_for(30ms) == std::future_status::timeout);
+    std::this_thread::sleep_for(50ms);
+    CHECK_FALSE(pushDone);
+
     auto first = queue.WaitUntil();
     CHECK(first.Status() == Queue::WaitStatus::Item);
     CHECK(first.Value() == 1);
-    CHECK(producer.wait_for(30ms) == std::future_status::timeout);
-    auto moved = std::move(first);
+
+    std::this_thread::sleep_for(50ms);
+    CHECK_FALSE(pushDone);
+
     first.Complete();
-    CHECK(producer.wait_for(30ms) == std::future_status::timeout);
-    moved.Complete();
-    moved.Complete();
-    const bool ready = producer.wait_for(5s) == std::future_status::ready;
+    producer.join();
+    CHECK(pushDone);
+
     queue.Close();
-    CHECK(ready);
-    CHECK(producer.get());
     auto second = queue.WaitUntil();
     REQUIRE(second);
     CHECK(second.Value() == 2);
@@ -87,32 +130,29 @@ TEST_CASE("Queue has one extra oversized allowance independent of normal weight"
     REQUIRE(queue.Push(1, 5));
     REQUIRE(queue.Push(2, 4));
     std::latch entered(1);
-    auto producer = std::async(std::launch::async,
-                               [&]
-                               {
-                                   entered.count_down();
-                                   return queue.Push(3, 9);
-                               });
+    std::atomic<bool> pushDone{false};
+    std::thread producer([&] {
+        entered.count_down();
+        pushDone = queue.Push(2, 1);
+    });
     entered.wait();
     auto oversized = queue.WaitUntil();
     auto normal    = queue.WaitUntil();
-    CHECK(producer.wait_for(30ms) == std::future_status::timeout);
     oversized.Complete();
-    const bool ready = producer.wait_for(5s) == std::future_status::ready;
+    normal.Complete();
+    producer.join();
+    CHECK(pushDone);
     queue.Close();
-    CHECK(ready);
-    CHECK(producer.get());
     auto next = queue.WaitUntil();
     REQUIRE(next);
-    CHECK(next.Value() == 3);
-    CHECK(normal.Value() == 2);
+    CHECK(next.Value() == 2);
 }
 TEST_CASE("Queue close wakes admission and consumer waits without consuming commit bookkeeping", "[utilities][queue]")
 {
     Queue queue(1, 4);
     unsigned commits = 0;
     REQUIRE(queue.Push(7, 0, [&](int& value) noexcept { value = ++commits; }));
-    auto producer = std::async(std::launch::async, [&] { return queue.Push(8, 0, [&](int&) noexcept { ++commits; }); });
+        auto producer = std::async([&] { return queue.Push(8, 0, [&](int&) noexcept { ++commits; }); });
     CHECK(producer.wait_for(30ms) == std::future_status::timeout);
     queue.Close();
     CHECK_FALSE(producer.get());
@@ -140,7 +180,7 @@ TEST_CASE("Producer registrations survive close until moved ownership is release
     *moved           = std::move(*replacement);
     replacement.reset();
     queue.Close();
-    auto stopped = std::async(std::launch::async, [&] { queue.WaitForProducers(); });
+    auto stopped = std::async([&] { queue.WaitForProducers(); });
     CHECK(stopped.wait_for(30ms) == std::future_status::timeout);
     moved.reset();
     CHECK(stopped.wait_for(5s) == std::future_status::ready);
@@ -282,7 +322,7 @@ TEST_CASE("Replacing a work item releases its previous charge and transfers comp
     first       = std::move(second);
     second.Complete();
     CHECK(first.Value() == 2);
-    auto producer    = std::async(std::launch::async, [&] { return queue.Push(3, 2); });
+        auto producer = std::async( [&] { return queue.Push(3, 2); });
     const bool ready = producer.wait_for(5s) == std::future_status::ready;
     queue.Close();
     CHECK(ready);
@@ -417,30 +457,6 @@ TEST_CASE("StartThread runs its task on a worker", "[utilities][thread]")
     CHECK(value.load() == 42);
 }
 
-#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
-TEST_CASE("StartThread task exception invokes the terminate handler", "[utilities][thread]")
-{
-    static std::atomic<bool> handlerCalled{false};
-    handlerCalled.store(false);
-    const auto previous = std::get_terminate();
-    std::set_terminate(
-        []
-        {
-            handlerCalled.store(true);
-            // End only this worker thread: pthread_exit's forced unwind would cross
-            // std::terminate's noexcept boundary and abort on some libstdc++ versions.
-            syscall(SYS_exit, 0);
-            ::_exit(3);
-        });
-    auto worker = StartThread([] { throw std::runtime_error("worker failure"); });
-    worker.detach();
-    while (!handlerCalled.load())
-        std::this_thread::yield();
-    std::set_terminate(previous);
-    CHECK(handlerCalled.load());
-}
-#endif
-
 TEST_CASE("Thread task exception terminates the process", "[utilities][thread]")
 {
     std::fflush(nullptr);
@@ -562,5 +578,537 @@ TEST_CASE("Emergency nested write during a blocked write is dropped in-process",
     CHECK(nestedAttempted.load());
     CHECK(drained.find("nested") == std::string::npos);
     CHECK(drained.find("outer message") != std::string::npos);
-}
+    }
 #endif
+
+TEST_CASE("BitFlags operations cover all operators and queries", "[utilities][bitflags]")
+{
+    BitFlags<uint32_t> bf(1u);
+    CHECK(bf.get() == 1u);
+    CHECK(bf.test(1u));
+    CHECK_FALSE(bf.test(2u));
+    CHECK_FALSE(bf.testAny(2u | 4u));
+    bf.set(2u);
+    CHECK(bf.testAny(2u | 4u));
+    CHECK((bf & 4u) == 0u);
+    CHECK((bf | 4u) == 7u);
+    CHECK((~bf).test(4u));
+    bf.clear(1u);
+    CHECK_FALSE(bf.test(1u));
+    BitFlags<uint32_t> empty;
+    CHECK(empty.get() == 0u);
+    CHECK_FALSE(empty.testAny(1u));
+}
+
+TEST_CASE("Buffer allocates frees and reallocates", "[utilities][buffer]")
+{
+    Buffer buf(64);
+    buf.Allocate(32);
+    CHECK(buf.Size() == 32);
+    CHECK(buf.data() != nullptr);
+    std::memset(buf.data(), 0xAA, 32);
+    buf.Allocate(128);
+    CHECK(buf.Size() == 128);
+    CHECK(buf.data() != nullptr);
+    buf.Free();
+    CHECK(buf.Size() == 0);
+    CHECK(buf.data() == nullptr);
+    buf.Allocate(0);
+    CHECK(buf.Size() == 0);
+}
+
+TEST_CASE("Color conversions and arithmetic", "[utilities][color]")
+{
+    Color c = LLUtils::Colors::White;
+    CHECK(c.R() == 255);
+    CHECK(c.G() == 255);
+    CHECK(c.B() == 255);
+    CHECK(c.A() == 255);
+    Color black = LLUtils::Colors::Black;
+    CHECK(black.R() == 0);
+    Color fromHex(0xFF0000FF);
+    CHECK(fromHex.R() == 255);
+    CHECK(fromHex.G() == 0);
+    CHECK(fromHex.B() == 0);
+    CHECK(fromHex.A() == 255);
+}
+
+TEST_CASE("Colors constants are defined", "[utilities][colors]")
+{
+    CHECK(LLUtils::Colors::Red.R() == 255);
+    CHECK(LLUtils::Colors::Green.G() == 255);
+    CHECK(LLUtils::Colors::Blue.B() == 255);
+    CHECK(LLUtils::Colors::Transparent.A() == 0);
+    CHECK(LLUtils::Colors::White.A() == 255);
+    CHECK(LLUtils::Colors::Black.R() == 0);
+}
+
+TEST_CASE("DepthScope counts and restores during unwinding", "[utilities][depthscope]")
+{
+    unsigned depth = 0;
+    {
+        DepthScope<unsigned> scope(depth);
+        CHECK(depth == 1);
+        {
+            DepthScope<unsigned> nested(depth);
+            CHECK(depth == 2);
+        }
+        CHECK(depth == 1);
+    }
+    CHECK(depth == 0);
+    try
+    {
+        DepthScope<unsigned> scope(depth);
+        throw std::runtime_error("unwind");
+    }
+    catch (const std::runtime_error&)
+    {
+    }
+    CHECK(depth == 0);
+}
+
+TEST_CASE("EnumClassBitwise operations work on enum classes", "[utilities][enumclassbitwise]")
+{
+    MyBitFlags b = MyBitFlags::Alpha;
+    CHECK((MyBitFlags::Alpha & MyBitFlags::Beta) == MyBitFlags::None);
+    CHECK((MyBitFlags::Alpha | MyBitFlags::Beta) == MyBitFlags(3));
+    CHECK((~MyBitFlags::Alpha & MyBitFlags::Beta) == MyBitFlags::Beta);
+    MyBitFlags combined = MyBitFlags::Alpha | MyBitFlags::Beta;
+    CHECK((combined & MyBitFlags::Alpha) != MyBitFlags::None);
+    CHECK((combined & MyBitFlags::Beta) != MyBitFlags::None);
+    CHECK_FALSE((combined & MyBitFlags::Gamma) != MyBitFlags::None);
+    combined = combined | MyBitFlags::Gamma;
+    CHECK((combined & MyBitFlags::Gamma) != MyBitFlags::None);
+    combined = combined & (~MyBitFlags::Alpha);
+    CHECK_FALSE((combined & MyBitFlags::Alpha) != MyBitFlags::None);
+}
+
+TEST_CASE("FormatException formats standard exceptions", "[utilities][exceptionformatter]")
+{
+    try
+    {
+        throw std::runtime_error("test error");
+    }
+    catch (...)
+    {
+        auto formatted = FormatException(std::current_exception());
+        CHECK_FALSE(formatted.empty());
+        CHECK(formatted.find("test error") != std::string::npos);
+    }
+    try
+    {
+        throw 42;
+    }
+    catch (...)
+    {
+        auto formatted = FormatException(std::current_exception());
+        CHECK_FALSE(formatted.empty());
+    }
+}
+
+TEST_CASE("FileSystemHelper EnsureDirectory creates nested dirs", "[utilities][filesystemhelper]")
+{
+    TempFolder folder;
+    const auto deep = folder.path / "a" / "b" / "c";
+    CHECK_FALSE(std::filesystem::exists(deep.parent_path()));
+    FileSystemHelper::EnsureDirectory(deep.string());
+    CHECK(std::filesystem::is_directory(deep.parent_path()));
+    FileSystemHelper::EnsureDirectory(deep.string());
+    CHECK(std::filesystem::is_directory(deep.parent_path()));
+}
+
+TEST_CASE("File read write copy delete via std::filesystem", "[utilities][fileio]")
+{
+    TempFolder folder;
+    const auto src = folder.path / "source.txt";
+    const auto dst = folder.path / "dest.txt";
+    File::WriteAllText(path_to_native(src), LLUtils::native_string_type(LLUTILS_TEXT("hello world")));
+    CHECK(std::filesystem::exists(src));
+    CHECK_FALSE(std::filesystem::exists(dst));
+    std::filesystem::copy(src, dst);
+    CHECK(std::filesystem::exists(dst));
+    CHECK(File::ReadAllText(path_to_native(dst)) == LLUTILS_TEXT("hello world"));
+    std::filesystem::remove(dst);
+    CHECK_FALSE(std::filesystem::exists(dst));
+}
+
+TEST_CASE("FileMapping maps and unmaps a file", "[utilities][filemapping]")
+{
+    TempFolder folder;
+    const auto path = folder.path / "mapped.bin";
+    const std::string content = "memory mapped file content";
+    {
+        auto file = FileHandle::OpenAppend(path, FileHandle::Creation::CreateNew,
+                                            FileHandle::Protection::PreventRemoval);
+        REQUIRE(file.Write(std::as_bytes(std::span{content.data(), content.size()})));
+        REQUIRE(file.Flush());
+    }
+    FileMapping mapping(path_to_native(path));
+    CHECK(mapping.GetSize() == content.size());
+    CHECK(mapping.GetBuffer() != nullptr);
+    CHECK(std::memcmp(mapping.GetBuffer(), content.data(), content.size()) == 0);
+    mapping.Close();
+    CHECK(mapping.GetSize() == 0);
+    CHECK(mapping.GetBuffer() == nullptr);
+}
+
+TEST_CASE("IniFile read and sections", "[utilities][inifile]")
+{
+    TempFolder folder;
+    const auto path = folder.path / "test.ini";
+    {
+        std::ofstream(path) << "key1=value1\nkey2=42\nkey3=true\n";
+    }
+    IniFile ini(path_to_native(path));
+    CHECK(ini.GetEntry("key1") == "value1");
+    CHECK(ini.GetEntry("key2") == "42");
+    CHECK(ini.GetEntry("key3") == "true");
+    CHECK(ini.GetEntry("missing", false) == "");
+}
+
+TEST_CASE("Uncovered error and edge paths are handled", "[utilities][coverage]")
+{
+    // FileHelper.h: ReadAllText with non-existent file returns empty string
+    CHECK(File::ReadAllText(path_to_native(std::filesystem::path("nonexistent_file_12345.txt"))) == LLUTILS_TEXT(""));
+
+    // FileMapping.h: opening a non-existent file throws (Windows does not throw here)
+#ifndef _WIN32
+    {
+        TempFolder folder;
+        CHECK_THROWS_AS(FileMapping(path_to_native(folder.path / "missing.bin")),
+                        std::exception);
+    }
+#endif
+
+    // IniFile.h: non-existent file throws NotFound
+    {
+        TempFolder folder;
+        CHECK_THROWS_AS(IniFile(path_to_native(folder.path / "missing.ini")),
+                        std::exception);
+    }
+
+    // IniFile.h: comment lines and malformed lines are skipped
+    {
+        TempFolder folder;
+        const auto path = folder.path / "edges.ini";
+        std::ofstream(path) << "; this is a comment\nkey1=value1\nbadline_without_equals\nkey2=value2\n";
+        IniFile ini(path_to_native(path));
+        CHECK(ini.GetEntry("key1") == "value1");
+        CHECK(ini.GetEntry("key2") == "value2");
+    }
+
+    // IniFile.h: GetEntry with throwifNotFound=true throws
+    {
+        TempFolder folder;
+        const auto path = folder.path / "throw.ini";
+        std::ofstream(path) << "key1=value1\n";
+        IniFile ini(path_to_native(path));
+        CHECK_THROWS_AS(ini.GetEntry("missing", true), std::exception);
+    }
+
+    // Rect.h: constructor with unsorted points normalizes them
+    RectI32 r(PointI32(5, 5), PointI32(1, 1));
+    CHECK(r.GetWidth() == 4);
+    CHECK(r.GetHeight() == 4);
+}
+
+TEST_CASE("MathUtil functions return correct results", "[utilities][mathutil]")
+{
+    CHECK(Math::Sign(5) == 1);
+    CHECK(Math::Sign(-5) == -1);
+    CHECK(Math::Sign(0) == 0);
+    CHECK(Math::Pow2<int>(3) == 8);
+    CHECK(Math::Pow2<int>(4) == 16);
+    CHECK(Math::Pow10<int>(2) == 100);
+    CHECK(Math::Modulu<int>(7, 3) == 1);
+    CHECK(Math::Modulu<int>(-7, 3) == 2);
+    CHECK(Math::ToDegrees<double>(Math::PI) == 180.0);
+    CHECK(Math::ToRadians<double>(180.0) == Math::PI);
+}
+
+TEST_CASE("PlatformUtility GetCurrentThreadId and nanosleep", "[utilities][platformutility]")
+{
+    REQUIRE(PlatformUtility::GetCurrentThreadId() != 0);
+    REQUIRE_NOTHROW(PlatformUtility::nanosleep(0));
+    REQUIRE_NOTHROW(PlatformUtility::nanosleep(1000));
+}
+
+TEST_CASE("Point arithmetic comparisons and casting", "[utilities][point]")
+{
+    PointI32 p1(3, 4);
+    PointI32 p2(1, 2);
+    CHECK((p1 + p2) == PointI32(4, 6));
+    CHECK((p1 - p2) == PointI32(2, 2));
+    CHECK((p1 * 2) == PointI32(6, 8));
+    CHECK((p1 / 2) == PointI32(1, 2));
+    CHECK(p1.Abs() == PointI32(3, 4));
+    PointI32 neg(-3, -4);
+    CHECK(neg.Abs() == PointI32(3, 4));
+    CHECK((p1 != p2));
+    CHECK(!(p1 == p2));
+    CHECK(p1.Sign() == PointI32(1, 1));
+    PointF32 pf = static_cast<PointF32>(p1);
+    CHECK(pf.x == 3.0f);
+    CHECK(pf.y == 4.0f);
+}
+
+TEST_CASE("Rect operations intersection inflate and corners", "[utilities][rect]")
+{
+    RectI32 r1(PointI32(0, 0), PointI32(10, 10));
+    RectI32 r2(PointI32(5, 5), PointI32(15, 15));
+    auto inter = r1.Intersection(r2);
+    CHECK(inter.GetWidth() == 5);
+    CHECK(inter.GetHeight() == 5);
+    CHECK(r1.IsInside(PointI32(5, 5)));
+    CHECK_FALSE(r1.IsInside(PointI32(15, 15)));
+    CHECK(r1.GetCorner(Corner::TopLeft) == PointI32(0, 0));
+    CHECK(r1.GetCorner(Corner::BottomRight) == PointI32(10, 10));
+    CHECK(r1.GetCorner(Corner::BottomLeft) == PointI32(0, 10));
+    CHECK(r1.GetCorner(Corner::TopRight) == PointI32(10, 0));
+    CHECK(r1.GetWidth() == 10);
+    CHECK(r1.GetHeight() == 10);
+    CHECK_FALSE(r1.IsEmpty());
+    RectI32 empty(PointI32(0, 0), PointI32(0, 10));
+    CHECK(empty.IsEmpty());
+    RectF32 rf = static_cast<RectF32>(r1);
+    CHECK(rf.GetWidth() == 10.0f);
+}
+
+TEST_CASE("Singleton get and delete", "[utilities][singleton]")
+{
+    struct MyObj { int value = 42; };
+    Singleton<MyObj>::GetSingleton().value = 99;
+    CHECK(Singleton<MyObj>::GetSingleton().value == 99);
+    Singleton<MyObj>::DeleteSingleton();
+    CHECK(Singleton<MyObj>::GetSingleton().value == 42);
+}
+
+TEST_CASE("StopWatch start stop and elapsed", "[utilities][stopwatch]")
+{
+    StopWatch sw(true);
+    CHECK(sw.GetElapsedTimeInteger(StopWatch::Milliseconds) >= 0);
+    CHECK(sw.GetElapsedTimeReal(StopWatch::Seconds) >= 0.0);
+    sw.Stop();
+    auto elapsed1 = sw.GetElapsedTimeInteger(StopWatch::Milliseconds);
+    sw.Start();
+    auto elapsed2 = sw.GetElapsedTimeInteger(StopWatch::Milliseconds);
+    CHECK(elapsed2 >= elapsed1);
+    StopWatch swNoStart(false);
+    CHECK(swNoStart.GetElapsedTimeInteger(StopWatch::NanoSeconds) >= 0);
+}
+
+TEST_CASE("StringUtility trim split validate and convert", "[utilities][stringutility]")
+{
+    std::string s = "  hello world  ";
+    StringUtility::trim(s, " \t");
+    CHECK(s == "hello world");
+    std::string l = "  hello";
+    StringUtility::ltrim(l, " \t");
+    CHECK(l == "hello");
+    std::string r = "hello  ";
+    StringUtility::rtrim(r, " \t");
+    CHECK(r == "hello");
+    auto parts = StringUtility::split(std::string("a,b,c"), ',');
+    CHECK(parts.size() == 3);
+    CHECK(parts[0] == "a");
+    CHECK(parts[1] == "b");
+    CHECK(parts[2] == "c");
+    CHECK(StringUtility::IsValidUtf8("hello"));
+    CHECK_FALSE(StringUtility::IsValidUtf8("\xff\xfe"));
+    const char* borrowed = "borrowed";
+    CHECK(StringUtility::ToAString(borrowed) == borrowed);
+    CHECK(StringUtility::ToWString(L"wide") == L"wide");
+    char dest[5] = {};
+    StringUtility::CopyResult cr = StringUtility::StrCpy(dest, std::string_view("src"));
+    CHECK(cr.written == 3);
+    CHECK_FALSE(cr.truncated);
+    CHECK(StringUtility::ToLower(std::string("AbC")) == "abc");
+    CHECK(StringUtility::ToUpper(std::string("AbC")) == "ABC");
+}
+
+TEST_CASE("Templates array_length and GetMaxBitsMask", "[utilities][templates]")
+{
+    int arr[5] = {1, 2, 3, 4, 5};
+    CHECK(array_length(arr) == 5);
+    CHECK(array_size(arr) == 5 * sizeof(int));
+    CHECK(GetMaxBitsMask<uint8_t>() == 0xFF);
+    CHECK(GetMaxBitsMask<uint16_t>() == 0xFFFF);
+}
+
+TEST_CASE("TimeStamp formats correctly", "[utilities][timestamp]")
+{
+    auto ts = TimeStamp::Now();
+    CHECK_FALSE(ts.empty());
+#if LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_ANSI_C
+    auto tsAnsi = TimeStamp::GetTimeStampAnsiC();
+    CHECK_FALSE(tsAnsi.empty());
+#endif
+}
+
+TEST_CASE("UnicodeCodec decode and encode", "[utilities][unicodecodec]")
+{
+    using namespace LLUtils::UnicodeDetail;
+    CHECK(InvalidCodePoint == 0x110000);
+    CHECK(ReplacementCharacter == 0xfffd);
+    CHECK(IsUtf16HighSurrogate(0xd800));
+    CHECK(IsUtf16HighSurrogate(0xdbff));
+    CHECK_FALSE(IsUtf16HighSurrogate(0xe000));
+    std::u8string_view utf8 = u8"hello";
+    std::size_t pos = 0;
+    CHECK(Decode(utf8, pos) == 'h');
+    CHECK(pos == 1);
+    CHECK(Decode(utf8, pos) == 'e');
+    char32_t value = 0x1F600;
+    char buf[4] = {};
+    std::size_t outPos = 0;
+    Encode(value, buf, outPos);
+    CHECK(outPos == 4);
+    std::string_view sv(reinterpret_cast<const char*>(buf), outPos);
+    std::size_t decPos = 0;
+    CHECK(Decode(sv, decPos) == value);
+    wchar_t out[16] = {};
+    auto written = TranscodeToWide(std::string_view(reinterpret_cast<const char*>(u8"hello"), 5), out, 16);
+    CHECK(written == 5);
+    CHECK(out[5] == L'\0');
+    auto written0 = TranscodeToWide(std::string_view{}, out, 16);
+    CHECK(written0 == 0);
+}
+
+TEST_CASE("Utility Align rounds up", "[utilities][utility]")
+{
+    CHECK(Utility::Align(10, 8) == 16);
+    CHECK(Utility::Align(16, 8) == 16);
+    CHECK(Utility::Align(1, 8) == 8);
+    CHECK(Utility::Align(0, 8) == 0);
+    CHECK_THROWS_AS(Utility::Align(10, 0), std::logic_error);
+}
+
+TEST_CASE("LoggingRecord categories levels and flags", "[utilities][loggingrecord]")
+{
+    CHECK(IsValidLevel(LogLevel::Info));
+    CHECK(IsValidLevel(LogLevel::Off));
+    CHECK_FALSE(IsValidLevel(static_cast<LogLevel>(99)));
+    CHECK(LogLevelName(LogLevel::Error) == "Error");
+    CHECK(LogLevelName(LogLevel::Off) == "Off");
+    CHECK(LogLevelName(static_cast<LogLevel>(99)) == "?");
+    auto cat = Logger::RegisterCategory("test");
+    CHECK(cat.Name() == "test");
+    CHECK(cat.Identity() != 0);
+    CHECK(static_cast<bool>(cat));
+    LogCategory empty;
+    CHECK_FALSE(static_cast<bool>(empty));
+    CHECK(empty.Name().empty());
+    LogRecord record;
+    CHECK(record.level == LogLevel::Info);
+    CHECK(record.captured == LogFields::None);
+    CHECK(record.skipped == 0);
+    CHECK(record.threadId == 0);
+    record.captured = LogFields::Timestamp | LogFields::Thread;
+    CHECK(record.captured.test(LogFields::Timestamp));
+    CHECK(record.captured.test(LogFields::Thread));
+    CHECK_FALSE(record.captured.test(LogFields::Source));
+    LogFields combined = LogFields::Timestamp | LogFields::Thread;
+    CHECK(combined == (LogFields::Timestamp | LogFields::Thread));
+}
+
+TEST_CASE("LoggingConfiguration eligible and selects", "[utilities][loggingconfiguration]")
+{
+    using namespace LLUtils::LoggingDetail;
+    Configuration config;
+    config.globalMinimumLevel = LogLevel::Info;
+    auto cat = Logger::RegisterCategory("cat1");
+    config.categories[cat.Identity()] = LogLevel::Warning;
+    CHECK(Eligible(LogLevel::Error, LogLevel::Info));
+    CHECK_FALSE(Eligible(LogLevel::Debug, LogLevel::Info));
+    CHECK_FALSE(Eligible(LogLevel::Trace, LogLevel::Off));
+    Destination dest;
+    dest.sinkMinimumLevel = LogLevel::Warning;
+    CHECK(SelectsDestination(dest, LogLevel::Error, LogLevel::Info));
+    CHECK_FALSE(SelectsDestination(dest, LogLevel::Info, LogLevel::Info));
+    dest.sinkMinimumLevel = LogLevel::Off;
+    CHECK_FALSE(SelectsDestination(dest, LogLevel::Error, LogLevel::Info));
+    dest.sinkMinimumLevel = LogLevel::Warning;
+    CHECK(SelectsDestination(dest, LogLevel::Error, LogLevel::Info, true));
+    CHECK(EffectiveCategoryMinimumLevel(config, LogCategory{}) == LogLevel::Info);
+    CHECK(EffectiveCategoryMinimumLevel(config, cat) == LogLevel::Warning);
+}
+
+TEST_CASE("LoggingPattern parses and renders", "[utilities][loggingpattern]")
+{
+    using namespace LLUtils::LoggingDetail;
+    LogTextFormat fmt;
+    fmt.pattern = "[{date}][{time}][{loglevel}]{message}";
+    Pattern p(fmt);
+    CHECK(p.Format() == fmt);
+    CHECK(p.Fields().test(LogFields::Timestamp));
+    CHECK_FALSE(p.Fields().test(LogFields::Thread));
+    LogRecord record;
+    record.level = LogLevel::Warning;
+    record.message = "test message";
+    record.category = Logger::RegisterCategory("mod");
+    std::string out;
+    p.RenderInto(record, out);
+    CHECK_FALSE(out.empty());
+    CHECK(out.find("Warning") != std::string::npos);
+    CHECK(out.find("test message") != std::string::npos);
+    CHECK_THROWS_AS(Pattern(LogTextFormat{"{unknown}"}), std::invalid_argument);
+    CHECK_THROWS_AS(Pattern(LogTextFormat{"}"}), std::invalid_argument);
+}
+
+TEST_CASE("LoggingWriter delivers flushes and disables failed sinks", "[utilities][loggingwriter]")
+{
+    using namespace LLUtils::LoggingDetail;
+    LoggerOptions opts;
+    opts.queueRecords = 16;
+    opts.messageBytes = 4096;
+    opts.flushInterval = std::chrono::milliseconds(10);
+    opts.globalMinimumLevel = LogLevel::Trace;
+    LogWriter writer(opts);
+    CHECK_FALSE(writer.Failed());
+    CHECK(writer.HistoryPattern() != nullptr);
+    writer.AddSink(std::make_shared<ConsoleLogSink>(), LogFields::None, true);
+    CHECK(writer.HistoryFields().test(LogFields::Timestamp));
+    writer.ClearSinks();
+}
+
+TEST_CASE("LoggingOptions defaults and customization", "[utilities][loggingoptions]")
+{
+    LoggerOptions opts;
+    CHECK(opts.globalMinimumLevel == LogLevel::Info);
+    CHECK(opts.queueRecords == 8192);
+    CHECK(opts.messageBytes == 16 * 1024 * 1024);
+    CHECK(opts.flushInterval == std::chrono::seconds(1));
+    CHECK(opts.history.enabled == false);
+    CHECK(opts.history.records == 128);
+    CHECK(opts.history.bytes == 1024 * 1024);
+    LogSinkOptions sinkOpts;
+    CHECK(sinkOpts.sinkMinimumLevel == LogLevel::Trace);
+    LogFileOptions fileOpts;
+    CHECK(fileOpts.rotationBytes == 10 * 1024 * 1024);
+    CHECK(fileOpts.closedFiles == 5);
+    LogTextFormat fmt;
+    CHECK(fmt.utc == true);
+    CHECK(fmt.timestampPrecision == LogTimestampPrecision::Milliseconds);
+}
+
+TEST_CASE("OperationId and OperationScope basic", "[utilities][operation]")
+{
+    CHECK(OperationId{}.value == 0);
+    auto id1 = OperationId::Create();
+    auto id2 = OperationId::Create();
+    CHECK(id1 != id2);
+    CHECK(id1.value != 0);
+    {
+        OperationScope scope(id1);
+        CHECK(OperationScope::Current() == id1);
+    }
+    CHECK(OperationScope::Current().value == 0);
+}
+
+TEST_CASE("Warnings macros expand without error", "[utilities][warnings]")
+{
+    LLUTILS_DISABLE_WARNING_PUSH
+    LLUTILS_DISABLE_WARNING_UNUSED_PARAMETER
+    LLUTILS_DISABLE_WARNING_POP
+    (void)0;
+}

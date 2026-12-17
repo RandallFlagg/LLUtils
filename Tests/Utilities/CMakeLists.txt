@@ -16,3 +16,10 @@ set_tests_properties(llutils.utilities PROPERTIES LABELS "LLUtils;Utilities")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(tests_utilities PRIVATE -Wl,--wrap=popen -Wl,--wrap=dladdr -Wl,--wrap=fdopen)
 endif()
+
+# Compile-gate: every public header must compile in the test suite.
+add_executable(tests_all_headers TestAllHeaders.cpp)
+target_link_libraries(tests_all_headers PRIVATE Catch2::Catch2WithMain LLUtils::LLUtils)
+set_target_properties(tests_all_headers PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED YES)
+add_test(NAME llutils.all_headers COMMAND tests_all_headers --reporter compact)
+set_tests_properties(llutils.all_headers PROPERTIES LABELS "LLUtils;Utilities")

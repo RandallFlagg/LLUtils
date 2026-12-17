@@ -142,6 +142,9 @@ namespace LLUtils
     #ifndef _SCL_SECURE_NO_WARNINGS
         #define _SCL_SECURE_NO_WARNINGS
     #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
 #elif defined(__EMSCRIPTEN__)
     #define LLUTILS_PLATFORM LLUTILS_PLATFORM_EMSCRIPTEN
 #elif defined(__APPLE_CC__)

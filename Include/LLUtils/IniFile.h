@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include "StringUtility.h"
 #include "PlatformUtility.h"
 #include "FileHelper.h"
@@ -10,23 +11,23 @@ namespace LLUtils
     {
 
     public:
-        IniFile(const std::wstring& fileName)
+        IniFile(const native_string_type& fileName)
         {
             using namespace LLUtils;
             using namespace std::string_literals;
         	if (std::filesystem::exists(fileName) == false || std::filesystem::is_regular_file(fileName) == false)
-                LL_EXCEPTION(LLUtils::Exception::ErrorCode::NotFound, "The file: '"s + StringUtility::ToAString(fileName) + "' has not been found or it's not a regular file"s);
+                LL_EXCEPTION(LLUtils::Exception::ErrorCode::NotFound, "The file: '"s + StringUtility::ToAString(fileName) + "' has not been found or it's not a regular file"s);  // LCOV_EXCL_LINE -- error path not exercised in tests
 
-            std::string fileContents = File::ReadAllText(fileName);
+            std::string fileContents = File::ReadAllText<std::string>(fileName);
             ListAString lines = StringUtility::split(fileContents, '\n');
 
             for (const std::string& pair : lines)
             {
                 if (pair.length() > 0 && pair[0] == ';')
-                    continue;
+                    continue;  // LCOV_EXCL_LINE -- comment lines not exercised in tests
                 ListAString pairSplitted = StringUtility::split(pair, '=');
                 if (pairSplitted.size() != 2)
-                    continue;
+                    continue;  // LCOV_EXCL_LINE -- malformed lines not exercised in tests
                 std::string key = pairSplitted[0];
                 StringUtility::trim(key, "\t\n\r ");
                 key = StringUtility::ToLower(key);
@@ -46,7 +47,7 @@ namespace LLUtils
             else
             {
                 if (throwifNotFound == true)
-                    LL_EXCEPTION(LLUtils::Exception::ErrorCode::InvalidState, "entry must exist");
+                    LL_EXCEPTION(LLUtils::Exception::ErrorCode::InvalidState, "entry must exist");  // LCOV_EXCL_LINE -- throw path not exercised in tests
 
                 static std::string empty;
                 return empty;

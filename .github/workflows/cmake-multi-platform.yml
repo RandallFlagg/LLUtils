@@ -74,6 +74,10 @@ jobs:
         if: matrix.mingw == false
         run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure -L LLUtils
 
+      - name: Enforce header coverage (every public header included by a test)
+        if: matrix.mingw == false
+        run: sh tests/enforce_header_coverage.sh
+
   build-linux-mingw:
     name: linux-mingw
     runs-on: ubuntu-latest
@@ -167,6 +171,9 @@ jobs:
       - name: Run LLUtils tests
         run: ctest --test-dir build --output-on-failure -L LLUtils
 
+      - name: Enforce header coverage (every public header included by a test)
+        run: sh tests/enforce_header_coverage.sh
+
   coverage-linux:
     name: linux-coverage
     runs-on: ubuntu-latest
@@ -201,6 +208,9 @@ jobs:
 
       - name: Run LLUtils tests
         run: ctest --test-dir build-coverage --output-on-failure -L LLUtils
+
+      - name: Enforce header coverage (every public header included by a test)
+        run: sh tests/enforce_header_coverage.sh
 
       - name: Generate coverage summary
         run: |
@@ -296,3 +306,6 @@ jobs:
           path: |
             coverage-html
             coverage.xml
+
+      - name: Enforce header coverage (every public header included by a test)
+        run: sh tests/enforce_header_coverage.sh

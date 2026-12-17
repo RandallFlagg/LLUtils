@@ -33,6 +33,7 @@ SOFTWARE.
     #define LLUTILS_TIMESTAMP_TECHNIQUE LLUTILS_TIMESTAMP_TECHNIQUE_WINDOWS_GETTIME
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_APPLE || LLUTILS_PLATFORM == LLUTILS_PLATFORM_APPLE_IOS || LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
     #define LLUTILS_TIMESTAMP_TECHNIQUE LLUTILS_TIMESTAMP_TECHNIQUE_GETTIMEOFDAY
+    #include <sys/time.h>
 #else
     #define LLUTILS_TIMESTAMP_TECHNIQUE LLUTILS_TIMESTAMP_TECHNIQUE_ANSI_C
 #endif
@@ -119,10 +120,23 @@ namespace LLUtils
 #if LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_GETTIMEOFDAY
         static native_string_type GetTimeStampTimeOfDay()
         {
-            LL_EXCEPTION_NOT_IMPLEMENT("time of day is not implemented");
+            struct timeval tv;
+            gettimeofday(&tv, nullptr);
+            const time_t timer = tv.tv_sec;
+            tm tm_info;
+            localtime_r(&timer, &tm_info);
+
+            std::array<native_char_type, 64> buffer;
+#if LLUTILS_CHARSET == LLUTILS_CHARSET_UNICODE
+            wcsftime(buffer.data(), buffer.size(), LLUTILS_TEXT("%Y-%m-%d %H:%M:%S"), &tm_info);
+#else
+            strftime(buffer.data(), buffer.size(), LLUTILS_TEXT("%Y-%m-%d %H:%M:%S"), &tm_info);
+#endif
+            return native_string_type(buffer.data());
         }
 #endif
 
+#if LLUTILS_TIMESTAMP_TECHNIQUE == LLUTILS_TIMESTAMP_TECHNIQUE_ANSI_C
         static native_string_type GetTimeStampAnsiC()
         {
 
@@ -133,14 +147,16 @@ namespace LLUtils
             localtime_s(&tm_info, &timer);
 
 #if LLUTILS_CHARSET == LLUTILS_CHARSET_UNICODE
-            wcsftime(buffer.data(), buffer.size(), TEXT("%Y-%m-%d %H:%M:%S"), &tm_info);
+            wcsftime(buffer.data(), buffer.size(), LLUTILS_TEXT("%Y-%m-%d %H:%M:%S"), &tm_info);
 #else
-            strftime(buffer.data(), buffer.size(), TEXT("%Y-%m-%d %H:%M:%S"), &tm_info);
+            strftime(buffer.data(), buffer.size(), LLUTILS_TEXT("%Y-%m-%d %H:%M:%S"), &tm_info);
 #endif
             
+
             
             return native_string_type(buffer.data());
         }
+#endif
 
     public:
         static native_string_type Now()
