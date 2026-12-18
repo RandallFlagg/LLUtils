@@ -47,10 +47,20 @@ jobs:
             mingw: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Cache Catch2
+        uses: ./.github/actions/cache-catch2
+        with:
+          workflow: cmake-multi-platform
+          job: ${{ matrix.job_name }}
+          build-directory: build
+          build-type: ${{ matrix.build_type }}
+          compiler: ${{ matrix.toolset == 'ClangCL' && 'clang-cl' || matrix.cpp_compiler }}
+          compiler-config: ${{ matrix.toolset || matrix.cpp_compiler }};unicode=${{ matrix.tests_unicode }};generator=${{ runner.os == 'Windows' && 'Visual Studio' || 'Unix Makefiles' }}
 
       - name: Install MinGW (only if mingw is true)
         if: matrix.mingw == true && matrix.container == ''
@@ -89,10 +99,20 @@ jobs:
         password: ${{ github.token }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Cache Catch2
+        uses: ./.github/actions/cache-catch2
+        with:
+          workflow: cmake-multi-platform
+          job: linux-mingw
+          build-directory: ${{ github.workspace }}/build
+          build-type: Release
+          compiler: x86_64-w64-mingw32-g++
+          compiler-config: MinGW-cross;Ninja;Release
 
       - name: Show container
         run: |
@@ -133,13 +153,23 @@ jobs:
       - name: Install git (needed by checkout in container)
         run: apk add --no-cache git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 1
 
       - name: Install toolchain
-        run: apk add --no-cache build-base cmake ninja clang binutils
+        run: apk add --no-cache build-base cmake ninja clang binutils tar
+
+      - name: Cache Catch2
+        uses: ./.github/actions/cache-catch2
+        with:
+          workflow: cmake-multi-platform
+          job: linux-musl-${{ matrix.compiler_name }}
+          build-directory: build
+          build-type: Release
+          compiler: ${{ matrix.cxx_compiler }}
+          compiler-config: musl;Ninja;${{ matrix.compiler_name }};Release
 
       - name: Configure CMake
         run: >
@@ -185,13 +215,23 @@ jobs:
       - name: Install git (needed by checkout in container)
         run: apk add --no-cache git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 1
 
       - name: Install toolchain
-        run: apk add --no-cache build-base cmake ninja lcov gzip
+        run: apk add --no-cache build-base cmake ninja lcov gzip tar
+
+      - name: Cache Catch2
+        uses: ./.github/actions/cache-catch2
+        with:
+          workflow: cmake-multi-platform
+          job: linux-coverage
+          build-directory: build-coverage
+          build-type: Debug
+          compiler: g++
+          compiler-config: musl;Ninja;coverage;Debug;--coverage
 
       - name: Configure CMake
         run: >
@@ -259,7 +299,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 1
@@ -269,6 +309,16 @@ jobs:
           if (!(Get-Command OpenCppCoverage -ErrorAction SilentlyContinue)) {
             choco install opencppcoverage -y --no-progress
           }
+
+      - name: Cache Catch2
+        uses: ./.github/actions/cache-catch2
+        with:
+          workflow: cmake-multi-platform
+          job: windows-coverage
+          build-directory: build
+          build-type: Release
+          compiler: cl
+          compiler-config: MSVC;Release;OpenCppCoverage
 
       - name: Configure CMake
         run: >
