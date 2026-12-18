@@ -36,7 +36,7 @@ runs:
           printf 'runner=%s/%s image=%s/%s\n' '${{ runner.os }}' '${{ runner.arch }}' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
           cat /etc/os-release
           uname -m
-          ldd --version 2>&1 | head -n 2 || true
+          if [ -f /etc/alpine-release ]; then apk info -v musl; else ldd --version 2>&1; fi
           cmake --version
           if command -v ninja >/dev/null 2>&1; then ninja --version; fi
           printf 'compiler-path=%s\n' "$compiler_path"
